@@ -469,9 +469,9 @@ router.put('/h5/save', requireStockTakeToken, async (req, res) => {
     const take = req.stockTake;
     const { items } = req.body;
 
-    if (take.status === 'completed' || take.status === 'cancelled') {
+    if (['submitted', 'reviewing', 'completed', 'cancelled'].includes(take.status)) {
       conn.release();
-      return res.status(400).json({ error: `当前状态(${take.status})不可编辑` });
+      return res.status(400).json({ error: `当前状态(${take.status})不可编辑，如需修改请先退回` });
     }
 
     await conn.beginTransaction();
@@ -757,6 +757,30 @@ router.post('/h5/review', requireStockTakeToken, async (req, res) => {
       }
     }
 
+    // 通过：完成前再做一次全量空值校验（防止提交后被写入空值）
+    {
+      const [missingRows] = await pool.query(
+        `SELECT item_name, unit, system_quantity, system_value
+         FROM stock_take_items
+         WHERE stock_take_id = ? AND actual_quantity IS NULL
+         ORDER BY category_name, item_name`,
+        [take.id]
+      );
+      if (missingRows.length > 0) {
+        const names = missingRows.slice(0, 10).map(r => r.item_name).join('、');
+        const more = missingRows.length > 10 ? ` 等 ${missingRows.length} 项` : '';
+        return res.status(400).json({
+          error: `还有 ${missingRows.length} 项物资未录入实盘数量，无法完成复核：${names}${more}。请退回后重新录入。`,
+          unfilled_items: missingRows.map(r => ({
+            item_name: r.item_name,
+            unit: r.unit,
+            system_quantity: Number(r.system_quantity) || 0,
+            system_value: Number(r.system_value) || 0,
+          })),
+        });
+      }
+    }
+
     // 通过：校验抽样结果
     if (!Array.isArray(samples)) {
       conn.release();
@@ -772,10 +796,12 @@ router.post('/h5/review', requireStockTakeToken, async (req, res) => {
         [s.item_detail_id, take.id]
       );
       if (itemRows.length === 0) continue;
-      const actualQty = Number(itemRows[0].actual_quantity);
+      const rawActualQty = itemRows[0].actual_quantity;
+      const actualQty = (rawActualQty === null || rawActualQty === undefined) ? null : Number(rawActualQty);
       const verifyQty = s.verify_quantity !== null && s.verify_quantity !== ''
         ? Number(s.verify_quantity) : null;
-      const matched = verifyQty !== null && verifyQty === actualQty;
+      // 任一为 NULL 都不算一致，避免 Number(null)=0 把空值误判为一致
+      const matched = actualQty !== null && verifyQty !== null && verifyQty === actualQty;
       if (!matched) allMatched = false;
       // 补全物资信息，避免 review_sample 被覆盖为只有 item_detail_id/verify_quantity 的对象
       // （否则 PDF 导出时 s.item_name/spec/unit 全为 undefined）
@@ -806,15 +832,28 @@ router.post('/h5/review', requireStockTakeToken, async (req, res) => {
       });
     }
 
-    // 全部一致 → 完成盘点（事务：写adjust流水 + 更新库存 + cost_summary）
+    // 全部一致 → 完成盘点（事务：先抢占状态，再写快照与流水）
     await conn.beginTransaction();
 
-    // 1. 更新盘点单状态
+    // 1. 乐观锁：只有 reviewing 才能完成，先更新状态并检查 affectedRows
+    const [claimResult] = await conn.query(`
+        UPDATE stock_takes SET status = 'completed', review_result = 'match',
+                               review_sample = ?,
+                               reviewed_by = NULL, reviewed_by_name = ?, reviewed_at = NOW(),
+                               reviewer_signature = ?, updated_at = NOW()
+        WHERE id = ? AND status = 'reviewing'
+      `, [JSON.stringify(updatedSamples), reviewerName, signature_data, take.id]);
+    if (claimResult.affectedRows !== 1) {
+      await conn.rollback();
+      return res.status(409).json({ error: '盘点单状态已变化，请刷新后重试' });
+    }
+
+    // 2. 状态抢占成功后再生成快照（只统计已录入且差异不为 0 的行）
     const [diffItems] = await pool.query(`
       SELECT sti.category_name, sti.item_name, sti.difference, sti.unit_price,
              sti.system_value, sti.actual_value
       FROM stock_take_items sti
-      WHERE sti.stock_take_id = ? AND sti.difference != 0
+      WHERE sti.stock_take_id = ? AND sti.actual_quantity IS NOT NULL AND sti.difference != 0
       ORDER BY sti.category_name
     `, [take.id]);
 
@@ -833,16 +872,10 @@ router.post('/h5/review', requireStockTakeToken, async (req, res) => {
     }
 
     await conn.query(`
-        UPDATE stock_takes SET status = 'completed', review_result = 'match',
-                               review_sample = ?,
-                               reviewed_by = NULL, reviewed_by_name = ?, reviewed_at = NOW(),
-                               reviewer_signature = ?,
-                               cost_summary = ?, updated_at = NOW()
-        WHERE id = ?
-      `, [JSON.stringify(updatedSamples), reviewerName, signature_data,
-          JSON.stringify(costSummary), take.id]);
+      UPDATE stock_takes SET cost_summary = ?, updated_at = NOW() WHERE id = ?
+    `, [JSON.stringify(costSummary), take.id]);
 
-    // 2. 写入盘点调整流水 + 更新库存
+    // 3. 写入盘点调整流水 + 更新库存
     //    created_at 归属到 period_month 月末最后一秒（权责发生制：8月盘点差异计入8月成本）
     const [pmY, pmM] = take.period_month.split('-').map(Number);
     const periodMonthEnd = new Date(pmY, pmM, 0, 23, 59, 59);  // pmM=当月(1-12)，日=0取"下月0号"即本月末日
@@ -876,7 +909,7 @@ router.post('/h5/review', requireStockTakeToken, async (req, res) => {
       JOIN stock_takes st ON sti.stock_take_id = st.id
       JOIN warehouses w ON st.warehouse_id = w.id
       LEFT JOIN departments d ON w.department_id = d.id
-      WHERE sti.stock_take_id = ? AND sti.difference != 0
+      WHERE sti.stock_take_id = ? AND sti.actual_quantity IS NOT NULL AND sti.difference != 0
     `, [take.id]);
 
     for (const item of allDiffItems) {
@@ -1001,6 +1034,22 @@ router.get('/progress/:month', requireAuth, async (req, res) => {
       `, [month, take_type]);
     }
 
+    // 补充每个盘点单的明细完整性统计（一次 GROUP BY，避免 N+1）
+    let itemStatMap = new Map();
+    if (takes.length > 0) {
+      const ids = takes.map(t => t.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const [statRows] = await pool.query(`
+        SELECT stock_take_id,
+               COUNT(*) as item_count,
+               SUM(CASE WHEN actual_quantity IS NOT NULL THEN 1 ELSE 0 END) as filled_count
+        FROM stock_take_items
+        WHERE stock_take_id IN (${placeholders})
+        GROUP BY stock_take_id
+      `, ids);
+      itemStatMap = new Map(statRows.map(s => [s.stock_take_id, s]));
+    }
+
     // 组装结果
     const result = warehouses.map(wh => {
       const takesForWh = takes.filter(t => t.warehouse_id === wh.id);
@@ -1009,6 +1058,9 @@ router.get('/progress/:month', requireAuth, async (req, res) => {
       if (latestTake) {
         status = latestTake.status; // draft/submitted/reviewing/returned/completed
       }
+      const latestStat = latestTake ? itemStatMap.get(latestTake.id) : null;
+      const itemCount = Number(latestStat?.item_count) || 0;
+      const filledCount = Number(latestStat?.filled_count) || 0;
       return {
         warehouse_id: wh.id,
         warehouse_name: wh.name,
@@ -1023,6 +1075,9 @@ router.get('/progress/:month', requireAuth, async (req, res) => {
         operator_name: latestTake?.operator_name || null,
         reviewed_at: latestTake?.reviewed_at || null,
         take_count: takesForWh.length,
+        item_count: itemCount,
+        filled_count: filledCount,
+        missing_count: Math.max(0, itemCount - filledCount),
       };
     });
 
@@ -1059,31 +1114,43 @@ router.get('/', requireAuth, async (req, res) => {
 
     const [rows] = await pool.query(sql, params);
 
-    // 为每个盘点单附加明细统计
-    const result = [];
-    for (const r of rows) {
-      const [stats] = await pool.query(`
-        SELECT
+    // 一次性统计全部盘点单的明细（避免逐单查询 N+1）
+    let statMap = new Map();
+    if (rows.length > 0) {
+      const ids = rows.map(r => r.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const [statRows] = await pool.query(`
+        SELECT stock_take_id,
           COUNT(*) as item_count,
           SUM(CASE WHEN actual_quantity IS NOT NULL THEN 1 ELSE 0 END) as filled_count,
-          SUM(CASE WHEN difference != 0 THEN 1 ELSE 0 END) as diff_count,
-          IFNULL(SUM(system_value), 0) as total_system_value,
-          IFNULL(SUM(actual_value), 0) as total_actual_value,
-          IFNULL(SUM(actual_value - system_value), 0) as total_diff_value
+          SUM(CASE WHEN actual_quantity IS NOT NULL AND difference != 0 THEN 1 ELSE 0 END) as diff_count,
+          IFNULL(SUM(CASE WHEN actual_quantity IS NOT NULL THEN system_value ELSE 0 END), 0) as total_system_value,
+          IFNULL(SUM(CASE WHEN actual_quantity IS NOT NULL THEN actual_value ELSE 0 END), 0) as total_actual_value,
+          IFNULL(SUM(CASE WHEN actual_quantity IS NOT NULL THEN actual_value - system_value ELSE 0 END), 0) as total_diff_value,
+          IFNULL(SUM(CASE WHEN actual_quantity IS NULL THEN system_value ELSE 0 END), 0) as missing_system_value
         FROM stock_take_items
-        WHERE stock_take_id = ?
-      `, [r.id]);
-
-      result.push({
-        ...r,
-        item_count: stats[0].item_count,
-        filled_count: stats[0].filled_count,
-        diff_count: stats[0].diff_count,
-        total_system_value: Number(stats[0].total_system_value),
-        total_actual_value: Number(stats[0].total_actual_value),
-        total_diff_value: Number(stats[0].total_diff_value),
-      });
+        WHERE stock_take_id IN (${placeholders})
+        GROUP BY stock_take_id
+      `, ids);
+      statMap = new Map(statRows.map(s => [s.stock_take_id, s]));
     }
+
+    const result = rows.map(r => {
+      const s = statMap.get(r.id) || {};
+      const itemCount = Number(s.item_count) || 0;
+      const filledCount = Number(s.filled_count) || 0;
+      return {
+        ...r,
+        item_count: itemCount,
+        filled_count: filledCount,
+        diff_count: Number(s.diff_count) || 0,
+        total_system_value: Number(s.total_system_value) || 0,
+        total_actual_value: Number(s.total_actual_value) || 0,
+        total_diff_value: Number(s.total_diff_value) || 0,
+        missing_count: Math.max(0, itemCount - filledCount),
+        missing_system_value: Number(s.missing_system_value) || 0,
+      };
+    });
 
     res.json(result);
   } catch (err) {
@@ -1296,9 +1363,9 @@ router.put('/:id', requireAuth, async (req, res, next) => {
       return res.status(404).json({ error: '盘点单不存在' });
     }
     const take = takeRows[0];
-    if (take.status === 'completed' || take.status === 'cancelled') {
+    if (['submitted', 'reviewing', 'completed', 'cancelled'].includes(take.status)) {
       conn.release();
-      return res.status(400).json({ error: `当前状态(${take.status})不可编辑` });
+      return res.status(400).json({ error: `当前状态(${take.status})不可编辑，如需修改请先退回` });
     }
 
     // 权限检查
@@ -1724,6 +1791,30 @@ router.post('/:id/review', requireAuth, async (req, res, next) => {
       return res.json({ success: true, message: '已退回，通知盘点人修改' });
     }
 
+    // 通过：完成前再做一次全量空值校验（防止提交后被写入空值）
+    {
+      const [missingRows] = await pool.query(
+        `SELECT item_name, unit, system_quantity, system_value
+         FROM stock_take_items
+         WHERE stock_take_id = ? AND actual_quantity IS NULL
+         ORDER BY category_name, item_name`,
+        [id]
+      );
+      if (missingRows.length > 0) {
+        const names = missingRows.slice(0, 10).map(r => r.item_name).join('、');
+        const more = missingRows.length > 10 ? ` 等 ${missingRows.length} 项` : '';
+        return res.status(400).json({
+          error: `还有 ${missingRows.length} 项物资未录入实盘数量，无法完成复核：${names}${more}。请退回后重新录入。`,
+          unfilled_items: missingRows.map(r => ({
+            item_name: r.item_name,
+            unit: r.unit,
+            system_quantity: Number(r.system_quantity) || 0,
+            system_value: Number(r.system_value) || 0,
+          })),
+        });
+      }
+    }
+
     // 通过：signature_data 可选（PC端）
     // 通过：校验抽样结果
     if (!Array.isArray(samples)) {
@@ -1740,10 +1831,12 @@ router.post('/:id/review', requireAuth, async (req, res, next) => {
         [s.item_detail_id, id]
       );
       if (itemRows.length === 0) continue;
-      const actualQty = Number(itemRows[0].actual_quantity);
+      const rawActualQty = itemRows[0].actual_quantity;
+      const actualQty = (rawActualQty === null || rawActualQty === undefined) ? null : Number(rawActualQty);
       const verifyQty = s.verify_quantity !== null && s.verify_quantity !== ''
         ? Number(s.verify_quantity) : null;
-      const matched = verifyQty !== null && verifyQty === actualQty;
+      // 任一为 NULL 都不算一致，避免 Number(null)=0 把空值误判为一致
+      const matched = actualQty !== null && verifyQty !== null && verifyQty === actualQty;
       if (!matched) allMatched = false;
       // 补全物资信息，避免 review_sample 被覆盖后 PDF 导出字段为 undefined
       updatedSamples.push({
@@ -1773,16 +1866,29 @@ router.post('/:id/review', requireAuth, async (req, res, next) => {
       });
     }
 
-    // 全部一致 → 完成盘点（事务：写adjust流水 + 更新库存 + cost_summary）
+    // 全部一致 → 完成盘点（事务：先抢占状态，再写快照与流水）
     await conn.beginTransaction();
 
-    // 1. 更新盘点单状态
-    // 生成 cost_summary（按分类汇总盈亏）
+    // 1. 乐观锁：只有 reviewing 才能完成，先更新状态并检查 affectedRows
+    const [pcClaimResult] = await conn.query(`
+      UPDATE stock_takes SET status = 'completed', review_result = 'match',
+                             review_sample = ?,
+                             reviewed_by = ?, reviewed_by_name = ?, reviewed_at = NOW(),
+                             reviewer_signature = ?, updated_at = NOW()
+      WHERE id = ? AND status = 'reviewing'
+    `, [JSON.stringify(updatedSamples), req.user.id, req.user.name || req.user.username,
+        signature_data || null, id]);
+    if (pcClaimResult.affectedRows !== 1) {
+      await conn.rollback();
+      return res.status(409).json({ error: '盘点单状态已变化，请刷新后重试' });
+    }
+
+    // 2. 状态抢占成功后再生成快照（按分类汇总盈亏，只统计已录入且差异不为 0 的行）
     const [diffItems] = await conn.query(`
       SELECT sti.category_name, sti.item_name, sti.difference, sti.unit_price,
              sti.system_value, sti.actual_value
       FROM stock_take_items sti
-      WHERE sti.stock_take_id = ? AND sti.difference != 0
+      WHERE sti.stock_take_id = ? AND sti.actual_quantity IS NOT NULL AND sti.difference != 0
       ORDER BY sti.category_name
     `, [id]);
 
@@ -1801,16 +1907,10 @@ router.post('/:id/review', requireAuth, async (req, res, next) => {
     }
 
     await conn.query(`
-      UPDATE stock_takes SET status = 'completed', review_result = 'match',
-                             review_sample = ?,
-                             reviewed_by = ?, reviewed_by_name = ?, reviewed_at = NOW(),
-                             reviewer_signature = ?,
-                             cost_summary = ?, updated_at = NOW()
-      WHERE id = ?
-    `, [JSON.stringify(updatedSamples), req.user.id, req.user.name || req.user.username,
-        signature_data || null, JSON.stringify(costSummary), id]);
+      UPDATE stock_takes SET cost_summary = ?, updated_at = NOW() WHERE id = ?
+    `, [JSON.stringify(costSummary), id]);
 
-    // 2. 写入盘点调整流水 + 更新库存
+    // 3. 写入盘点调整流水 + 更新库存
     //    created_at 归属到 period_month 月末最后一秒（权责发生制：8月盘点差异计入8月成本）
     const [pcPmY, pcPmM] = take.period_month.split('-').map(Number);
     const pcPeriodMonthEnd = new Date(pcPmY, pcPmM, 0, 23, 59, 59);
@@ -1844,7 +1944,7 @@ router.post('/:id/review', requireAuth, async (req, res, next) => {
       JOIN stock_takes st ON sti.stock_take_id = st.id
       JOIN warehouses w ON st.warehouse_id = w.id
       LEFT JOIN departments d ON w.department_id = d.id
-      WHERE sti.stock_take_id = ? AND sti.difference != 0
+      WHERE sti.stock_take_id = ? AND sti.actual_quantity IS NOT NULL AND sti.difference != 0
     `, [id]);
 
     for (const item of allDiffItems) {
@@ -2094,13 +2194,25 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
       } catch { reviewSample = null; }
     }
 
-    // 解析 cost_summary
-    let costSummary = null;
-    if (take.cost_summary) {
-      try {
-        costSummary = typeof take.cost_summary === 'string'
-          ? JSON.parse(take.cost_summary) : take.cost_summary;
-      } catch { costSummary = null; }
+    // 空值行（未录入）不参与任何金额合计
+    const missingItems = items.filter(it => it.actual_quantity === null || it.actual_quantity === undefined);
+    const missingCount = missingItems.length;
+    const missingSystemValue = missingItems.reduce((s, it) => s + (Number(it.system_value) || 0), 0);
+
+    // PDF 两节统一用同一份“已录入且差异不为 0”的数据计算，避免快照与明细口径不一致
+    const pdfCostSummary = {};
+    for (const it of items) {
+      if (it.actual_quantity === null || it.actual_quantity === undefined) continue;
+      if (Number(it.difference) === 0) continue;
+      const cat = it.category_name || '未分类';
+      if (!pdfCostSummary[cat]) pdfCostSummary[cat] = { items: [], total_diff: 0 };
+      const diffValue = (Number(it.actual_value) || 0) - (Number(it.system_value) || 0);
+      pdfCostSummary[cat].items.push({
+        item_name: it.item_name,
+        difference: Number(it.difference),
+        diff_value: diffValue,
+      });
+      pdfCostSummary[cat].total_diff += diffValue;
     }
 
     const path = require('path');
@@ -2152,7 +2264,8 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
     doc.moveDown(0.5);
 
     // 盈亏汇总
-    if (costSummary && Object.keys(costSummary).length > 0) {
+    let grandTotal = 0;
+    if (Object.keys(pdfCostSummary).length > 0) {
       doc.fontSize(12).font(hasChineseFont ? 'Chinese-Bold' : 'Helvetica-Bold').text('一、盈亏汇总（按分类）', { underline: true });
       doc.moveDown(0.3);
       let currentY = doc.y;
@@ -2169,8 +2282,7 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
       doc.moveTo(tableX, currentY).lineTo(tableX + tableWidth, currentY).stroke();
 
       doc.font(hasChineseFont ? 'Chinese-Regular' : 'Helvetica');
-      let grandTotal = 0;
-      for (const [cat, data] of Object.entries(costSummary)) {
+      for (const [cat, data] of Object.entries(pdfCostSummary)) {
         x = tableX;
         const totalDiff = toNum(data.total_diff);
         grandTotal += totalDiff;
@@ -2185,13 +2297,20 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
       // 合计行
       doc.font(hasChineseFont ? 'Chinese-Bold' : 'Helvetica-Bold');
       x = tableX;
-      const totalCells = ['合计', String(Object.values(costSummary).reduce((s, d) => s + d.items.length, 0)), `¥${grandTotal.toFixed(2)}`];
+      const totalCells = ['合计', String(Object.values(pdfCostSummary).reduce((s, d) => s + d.items.length, 0)), `¥${grandTotal.toFixed(2)}`];
       for (let i = 0; i < totalCells.length; i++) {
         const align = i === 0 ? 'left' : (i === totalCells.length - 1 ? 'right' : 'center');
         doc.text(totalCells[i], x + 3, currentY + 2, { width: sumColWidths[i] - 6, align });
         x += sumColWidths[i];
       }
-      doc.y = currentY + fixedRowHeight + 10;
+      currentY += fixedRowHeight;
+      if (missingCount > 0) {
+        doc.font(hasChineseFont ? 'Chinese-Regular' : 'Helvetica').fontSize(7).fillColor('#b45309')
+          .text(`未录入 ${missingCount} 项，系统额 ¥${missingSystemValue.toFixed(2)} 未参与盈亏计算`, tableX, currentY + 2);
+        doc.fillColor('#000000');
+        currentY += 12;
+      }
+      doc.y = currentY + 10;
     }
 
     // 盘点明细表
@@ -2226,6 +2345,7 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
     let totalSysVal = 0, totalActVal = 0, totalDiffVal = 0;
     for (const it of items) {
       currentY = checkPageBreak(currentY, itemRowHeight);
+      const isMissing = it.actual_quantity === null || it.actual_quantity === undefined;
       const sysQty = toNum(it.system_quantity);
       const actQty = toNum(it.actual_quantity);
       const diffQty = toNum(it.difference);
@@ -2233,16 +2353,19 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
       const sysVal = toNum(it.system_value);
       const actVal = toNum(it.actual_value);
       const diffVal = actVal - sysVal;
-      totalSysVal += sysVal;
-      totalActVal += actVal;
-      totalDiffVal += diffVal;
+      // 空值整行剔除：系统额/实盘额/差异额三项都不参与合计
+      if (!isMissing) {
+        totalSysVal += sysVal;
+        totalActVal += actVal;
+        totalDiffVal += diffVal;
+      }
       const cells = [
         it.category_name || '-', it.item_name, it.spec || '-', it.unit || '-',
-        sysQty, (it.actual_quantity === null || it.actual_quantity === undefined) ? '-' : actQty,
-        (it.actual_quantity === null || it.actual_quantity === undefined) ? '-' : diffQty,
-        unitPrice.toFixed(2), sysVal.toFixed(2),
-        (it.actual_quantity === null || it.actual_quantity === undefined) ? '-' : actVal.toFixed(2),
-        (it.actual_quantity === null || it.actual_quantity === undefined) ? '-' : diffVal.toFixed(2),
+        sysQty, isMissing ? '-' : actQty,
+        isMissing ? '-' : diffQty,
+        unitPrice.toFixed(2), isMissing ? '-' : sysVal.toFixed(2),
+        isMissing ? '-' : actVal.toFixed(2),
+        isMissing ? '-' : diffVal.toFixed(2),
       ];
       x = tableX;
       for (let i = 0; i < cells.length; i++) {
@@ -2265,6 +2388,21 @@ router.get('/:id/report-pdf', requireAuthOrStockTakeToken, async (req, res) => {
       x += itemColWidths[i];
     }
     doc.y = currentY + itemRowHeight + 10;
+
+    if (missingCount > 0) {
+      doc.font(hasChineseFont ? 'Chinese-Regular' : 'Helvetica').fontSize(7).fillColor('#b45309')
+        .text(`未录入 ${missingCount} 项，系统额 ¥${missingSystemValue.toFixed(2)} 未参与盈亏计算`, tableX, doc.y);
+      doc.fillColor('#000000');
+      doc.moveDown(0.6);
+    }
+    // 口径一致性校验（分位容差 0.01）
+    if (Math.abs(grandTotal - totalDiffVal) > 0.01) {
+      console.error(`[stock-takes report-pdf] 报表口径不一致 take=${take.take_no} summary=${grandTotal.toFixed(2)} detail=${totalDiffVal.toFixed(2)}`);
+      doc.fillColor('#dc2626').font(hasChineseFont ? 'Chinese-Bold' : 'Helvetica-Bold').fontSize(9)
+        .text(`注意：报表口径校验不一致（盈亏汇总 ¥${grandTotal.toFixed(2)}，明细合计 ¥${totalDiffVal.toFixed(2)}），请勿直接用于结算。`);
+      doc.fillColor('#000000');
+      doc.moveDown(0.6);
+    }
 
     // 抽样核验记录
     if (reviewSample && Array.isArray(reviewSample) && reviewSample.length > 0) {
@@ -2377,7 +2515,7 @@ router.get('/trends', requireAuth, async (req, res) => {
     const [rows] = await pool.query(`
       SELECT * FROM (
         SELECT st.period_month,
-               IFNULL(SUM(sti.actual_value - sti.system_value), 0) as total_diff_value,
+               IFNULL(SUM(CASE WHEN sti.actual_quantity IS NOT NULL THEN sti.actual_value - sti.system_value ELSE 0 END), 0) as total_diff_value,
                COUNT(DISTINCT st.id) as take_count,
                GROUP_CONCAT(DISTINCT w.name) as warehouse_names
         FROM stock_takes st
