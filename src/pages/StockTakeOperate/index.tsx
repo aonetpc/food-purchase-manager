@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import {
   ClipboardCheck, Search, Save, Send, AlertCircle, AlertTriangle, CheckCircle, Info,
   ArrowLeft, Package, Loader2, Filter, X, TrendingUp, TrendingDown, Minus,
-  FileDown, RotateCcw, Edit3,
+  FileDown, RotateCcw,
 } from 'lucide-react';
 
 // ================================================
@@ -256,6 +256,10 @@ export default function StockTakeOperate() {
   // 提示
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'warn' | 'info'; msg: string } | null>(null);
 
+  // 未录入抽屉 / 定位高亮
+  const [showMissingDrawer, setShowMissingDrawer] = useState(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+
   // 3秒后清除提示
   useEffect(() => {
     if (toast) {
@@ -389,6 +393,16 @@ export default function StockTakeOperate() {
     };
   }, [editItems]);
 
+  // 未录入清单（实盘数量为 null 的行）
+  const missingItems = useMemo(
+    () => editItems.filter((it) => it.actual_quantity === null),
+    [editItems]
+  );
+  const missingSystemValue = useMemo(
+    () => missingItems.reduce((s, it) => s + (Number(it.system_value) || 0), 0),
+    [missingItems]
+  );
+
   // ---- 更新明细（实时重算差异/价值） ----
   const updateItem = (id: string, patch: Partial<StockTakeItem>) => {
     setEditItems((prev) =>
@@ -426,17 +440,23 @@ export default function StockTakeOperate() {
     setToast({ type: 'success', msg: '已将未录入项填为系统数量' });
   };
 
-  // ---- 保存（仅提交修改过的 items） ----
-  const handleSave = async (silent = false): Promise<boolean> => {
+  // ---- 保存（仅提交修改过的 items；可传入覆盖项用于“全部采用账面数量”后立即提交） ----
+  const handleSave = async (
+    silent = false,
+    itemsOverride?: StockTakeItem[],
+    modifiedOverride?: Set<string>
+  ): Promise<boolean> => {
     if (!token) return false;
-    if (modifiedIds.size === 0) {
+    const itemsSrc = itemsOverride || editItems;
+    const modifiedSrc = modifiedOverride || modifiedIds;
+    if (modifiedSrc.size === 0) {
       if (!silent) setToast({ type: 'success', msg: '没有需要保存的修改' });
       return true;
     }
     setSaving(true);
     try {
-      const payload = editItems
-        .filter((it) => modifiedIds.has(it.id))
+      const payload = itemsSrc
+        .filter((it) => modifiedSrc.has(it.id))
         .map((it) => ({
           id: it.id,
           actual_quantity: it.actual_quantity,
@@ -462,11 +482,12 @@ export default function StockTakeOperate() {
     }
   };
 
-  // ---- 提交复核（先保存再提交） ----
-  const handleSubmit = async () => {
+  // ---- 提交复核（先保存再提交；支持传入覆盖后的明细） ----
+  const submitWith = async (itemsSrc: StockTakeItem[], modifiedSrc: Set<string>) => {
     if (!token) return;
-    if (summary.unfilled > 0) {
-      setToast({ type: 'error', msg: `还有 ${summary.unfilled} 项物资未录入实盘数量，请先录入或点击「全部实盘=系统」` });
+    const unfilled = itemsSrc.filter((it) => it.actual_quantity === null).length;
+    if (unfilled > 0) {
+      setShowMissingDrawer(true);
       return;
     }
     const sigToSend = signatureData || savedSignature;
@@ -476,7 +497,7 @@ export default function StockTakeOperate() {
     }
     setSubmitting(true);
     try {
-      const saved = await handleSave(true);
+      const saved = await handleSave(true, itemsSrc, modifiedSrc);
       if (!saved) { setSubmitting(false); return; }
       const res = await fetch(`${BASE_URL}/stock-takes/h5/submit?token=${encodeURIComponent(token)}`, {
         method: 'POST',
@@ -489,6 +510,7 @@ export default function StockTakeOperate() {
       if (typeof data?.warn === 'string' && data.warn.length > 0) {
         setToast({ type: 'warn', msg: data.warn });
       }
+      setShowMissingDrawer(false);
       setJustSubmitted(true);
       setViewMode(true);
     } catch (err: any) {
@@ -496,6 +518,55 @@ export default function StockTakeOperate() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = () => submitWith(editItems, modifiedIds);
+
+  // ---- 未录入：清筛选 → 关闭抽屉 → 滚动定位 → 高亮 2 秒 → 聚焦输入框 ----
+  const focusMissingItem = (id: string) => {
+    setShowMissingDrawer(false);
+    setKeyword('');
+    setCatFilter('');
+    setOnlyDiff(false);
+    setHighlightId(id);
+    window.setTimeout(() => {
+      const row = document.getElementById(`item-row-${id}`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => {
+        const input = document.getElementById(`actual-input-${id}`) as HTMLInputElement | null;
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }, 350);
+    }, 60);
+    window.setTimeout(() => setHighlightId(null), 2200);
+  };
+
+  // ---- 全部采用账面数量（二次确认后填充并继续提交） ----
+  const fillAllWithBookAndSubmit = () => {
+    if (missingItems.length === 0) return;
+    const ok = window.confirm(
+      `将 ${missingItems.length} 项未录入物资按账面数量填充并继续提交？\n合计系统价值 ${formatCurrency(missingSystemValue)}。\n填充后备注将记为「未录入，按账面数量填充」。`
+    );
+    if (!ok) return;
+    const nextItems = editItems.map((it) =>
+      it.actual_quantity === null
+        ? {
+            ...it,
+            actual_quantity: Number(it.system_quantity),
+            difference: 0,
+            actual_value: Number(it.system_value),
+            remark: '未录入，按账面数量填充',
+          }
+        : it
+    );
+    const nextModified = new Set(modifiedIds);
+    missingItems.forEach((it) => nextModified.add(it.id));
+    setEditItems(nextItems);
+    setModifiedIds(nextModified);
+    setShowMissingDrawer(false);
+    submitWith(nextItems, nextModified);
   };
 
   // ---- 修改抽样核验数量 ----
@@ -825,7 +896,13 @@ export default function StockTakeOperate() {
                 : (actual === null ? '' : String(actual));
 
               return (
-                <div key={it.id} className="bg-white rounded-lg shadow-sm p-2 sm:p-3">
+                <div
+                  key={it.id}
+                  id={`item-row-${it.id}`}
+                  className={`bg-white rounded-lg shadow-sm p-2 sm:p-3 transition-all ${
+                    highlightId === it.id ? 'ring-2 ring-amber-400 bg-amber-50' : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2 mb-1.5 sm:mb-2">
                     <div className="flex-1 min-w-0">
                       <h3 className="text-sm sm:text-base font-semibold text-gray-800 truncate">{it.item_name}</h3>
@@ -834,6 +911,11 @@ export default function StockTakeOperate() {
                         {it.unit && <span>单位: {it.unit}</span>}
                       </div>
                     </div>
+                    {it.remark && it.remark.includes('按账面数量填充') && (
+                      <span className="shrink-0 text-[11px] sm:text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700">
+                        账面
+                      </span>
+                    )}
                     {it.category_name && (
                       <span className="shrink-0 text-[11px] sm:text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
                         {it.category_name}
@@ -854,6 +936,7 @@ export default function StockTakeOperate() {
                     <div className="flex items-center gap-2 flex-1 justify-end">
                       {editable ? (
                         <input
+                          id={`actual-input-${it.id}`}
                           type="number"
                           step="any"
                           inputMode="decimal"
@@ -1083,7 +1166,21 @@ export default function StockTakeOperate() {
       {/* 底部操作栏 */}
       {(editable || canReview || meta?.status === 'completed') && (
         <div className="fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-gray-200 shadow-[0_-2px_8px_rgba(0,0,0,0.06)]">
-          <div className="max-w-xl mx-auto px-4 py-3 flex items-center gap-3">
+          <div className="max-w-xl mx-auto px-4 py-2">
+            {editable && (
+              <button
+                type="button"
+                onClick={() => setShowMissingDrawer(true)}
+                className="w-full text-center text-xs mb-1.5 text-gray-500 hover:text-primary-600"
+              >
+                已录入 {summary.filled}/{summary.total} · 还有{' '}
+                <span className={summary.unfilled > 0 ? 'text-amber-600 font-semibold' : 'text-emerald-600 font-semibold'}>
+                  {summary.unfilled}
+                </span>{' '}
+                项未录入
+              </button>
+            )}
+            <div className="flex items-center gap-3">
             {/* 盘点录入：保存 + 提交 */}
             {editable && (
               <>
@@ -1113,13 +1210,6 @@ export default function StockTakeOperate() {
                 </button>
               </>
             )}
-            {/* 只读模式：重新编辑按钮 */}
-            {viewMode && meta?.role === 'operator' && meta?.status !== 'completed' && meta?.status !== 'cancelled' && (
-              <button onClick={() => setViewMode(false)}
-                className="flex-1 inline-flex items-center justify-center gap-2 py-3 rounded-xl text-base font-medium bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200">
-                <Edit3 size={18} /> 重新编辑
-              </button>
-            )}
             {/* 已完成：导出PDF */}
             {meta?.status === 'completed' && (
               <button onClick={handleExportPdf} disabled={loading}
@@ -1127,6 +1217,62 @@ export default function StockTakeOperate() {
                 <FileDown size={18} /> 导出盘点报告
               </button>
             )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 未录入抽屉：逐项去填写 / 全部采用账面数量 */}
+      {showMissingDrawer && editable && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-end" onClick={() => setShowMissingDrawer(false)}>
+          <div
+            className="bg-white w-full max-w-4xl mx-auto rounded-t-2xl max-h-[80vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-gray-200 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-gray-800">还有 {missingItems.length} 项未录入实盘数量</h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  合计系统价值 {formatCurrency(missingSystemValue)}，未录入项不参与盈亏合计
+                </p>
+              </div>
+              <button onClick={() => setShowMissingDrawer(false)} className="text-gray-400 hover:text-gray-600 p-1">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-3 py-2 space-y-2">
+              {missingItems.map((it) => (
+                <div key={it.id} className="flex items-center gap-3 border border-gray-200 rounded-lg px-3 py-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium text-gray-800 truncate">{it.item_name}</p>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      单位 {it.unit || '-'} · 系统数量 {formatNumber(it.system_quantity)} · 系统价值 {formatCurrency(it.system_value)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => focusMissingItem(it.id)}
+                    className="shrink-0 px-3 py-1.5 rounded-lg text-sm font-medium bg-primary-50 text-primary-700 border border-primary-200"
+                  >
+                    去填写
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="px-4 py-3 border-t border-gray-200 flex items-center gap-2">
+              <button
+                onClick={() => setShowMissingDrawer(false)}
+                className="flex-1 py-2.5 rounded-xl text-sm font-medium bg-gray-100 text-gray-700"
+              >
+                关闭
+              </button>
+              <button
+                onClick={fillAllWithBookAndSubmit}
+                disabled={submitting}
+                className="flex-[2] py-2.5 rounded-xl text-sm font-medium bg-amber-500 text-white disabled:opacity-50"
+              >
+                全部采用账面数量（{missingItems.length} 项）
+              </button>
+            </div>
           </div>
         </div>
       )}

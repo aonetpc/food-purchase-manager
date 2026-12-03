@@ -271,6 +271,10 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
   const [keyword, setKeyword] = useState('');
   const [onlyDiff, setOnlyDiff] = useState(false);
 
+  // 未录入弹窗 / 定位高亮
+  const [showMissingModal, setShowMissingModal] = useState(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+
   // 复核态
   const [reviewSamples, setReviewSamples] = useState<ReviewSample[]>([]);
   const [loadingReview, setLoadingReview] = useState(false);
@@ -537,6 +541,15 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
     };
   }, [editItems]);
 
+  const missingItems = useMemo(
+    () => editItems.filter((it) => it.actual_quantity === null),
+    [editItems]
+  );
+  const missingSystemValue = useMemo(
+    () => missingItems.reduce((s, it) => s + (Number(it.system_value) || 0), 0),
+    [missingItems]
+  );
+
   // 实盘是否可编辑
   const editable = detail ? ['draft', 'returned'].includes(detail.status) : false;
 
@@ -578,18 +591,24 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
     setSuccessMsg('已将未录入项填为系统数量');
   };
 
-  // ---- 保存（仅提交修改过的 items） ----
-  const handleSave = async (silent = false): Promise<boolean> => {
+  // ---- 保存（仅提交修改过的 items；支持传入覆盖项） ----
+  const handleSave = async (
+    silent = false,
+    itemsOverride?: StockTakeItem[],
+    modifiedOverride?: Set<string>
+  ): Promise<boolean> => {
     if (!currentTakeId) return false;
-    if (modifiedIds.size === 0) {
+    const itemsSrc = itemsOverride || editItems;
+    const modifiedSrc = modifiedOverride || modifiedIds;
+    if (modifiedSrc.size === 0) {
       if (!silent) setSuccessMsg('没有需要保存的修改');
       return true;
     }
     setSaving(true);
     setError('');
     try {
-      const payload = editItems
-        .filter((it) => modifiedIds.has(it.id))
+      const payload = itemsSrc
+        .filter((it) => modifiedSrc.has(it.id))
         .map((it) => ({
           id: it.id,
           actual_quantity: it.actual_quantity,
@@ -609,26 +628,77 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
     }
   };
 
-  // ---- 提交复核（先保存再提交） ----
-  const handleSubmit = async () => {
+  // ---- 提交复核（先保存再提交；支持传入覆盖后的明细） ----
+  const submitWith = async (itemsSrc: StockTakeItem[], modifiedSrc: Set<string>) => {
     if (!currentTakeId) return;
-    if (summary.unfilled > 0) {
-      setError(`还有 ${summary.unfilled} 项物资未录入实盘数量，请先录入或点击「全部实盘=系统」`);
+    const unfilled = itemsSrc.filter((it) => it.actual_quantity === null).length;
+    if (unfilled > 0) {
+      setShowMissingModal(true);
       return;
     }
     setSubmitting(true);
     setError('');
     try {
-      const saved = await handleSave(true);
+      const saved = await handleSave(true, itemsSrc, modifiedSrc);
       if (!saved) { setSubmitting(false); return; }
       const data = await api.post<{ success: boolean; message?: string }>(`/stock-takes/${currentTakeId}/submit`);
       setSuccessMsg(data.message || '已提交，等待财务复核');
+      setShowMissingModal(false);
       backToList();
     } catch (err: any) {
       setError(err.message || '提交失败');
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = () => submitWith(editItems, modifiedIds);
+
+  // ---- 未录入：清筛选 → 关闭弹窗 → 滚动定位 → 高亮 2 秒 → 聚焦输入框 ----
+  const focusMissingItem = (id: string) => {
+    setShowMissingModal(false);
+    setKeyword('');
+    setCatFilter('');
+    setOnlyDiff(false);
+    setHighlightId(id);
+    window.setTimeout(() => {
+      const row = document.getElementById(`item-row-${id}`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => {
+        const input = document.getElementById(`actual-input-${id}`) as HTMLInputElement | null;
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }, 350);
+    }, 60);
+    window.setTimeout(() => setHighlightId(null), 2200);
+  };
+
+  // ---- 全部采用账面数量（二次确认后填充并继续提交） ----
+  const fillAllWithBookAndSubmit = () => {
+    if (missingItems.length === 0) return;
+    const ok = window.confirm(
+      `将 ${missingItems.length} 项未录入物资按账面数量填充并继续提交？\n合计系统价值 ${formatCurrency(missingSystemValue)}。\n填充后备注将记为「未录入，按账面数量填充」。`
+    );
+    if (!ok) return;
+    const nextItems = editItems.map((it) =>
+      it.actual_quantity === null
+        ? {
+            ...it,
+            actual_quantity: Number(it.system_quantity),
+            difference: 0,
+            actual_value: Number(it.system_value),
+            remark: '未录入，按账面数量填充',
+          }
+        : it
+    );
+    const nextModified = new Set(modifiedIds);
+    missingItems.forEach((it) => nextModified.add(it.id));
+    setEditItems(nextItems);
+    setModifiedIds(nextModified);
+    setShowMissingModal(false);
+    submitWith(nextItems, nextModified);
   };
 
   // ---- 取消盘点（管理员/财务，标记为cancelled，不删除数据） ----
@@ -1206,6 +1276,7 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
           modifiedCount={modifiedIds.size}
           updateItem={updateItem}
           fillAllWithSystem={fillAllWithSystem}
+          highlightId={highlightId}
           saving={saving}
           submitting={submitting}
           onSave={() => handleSave(false)}
@@ -1329,6 +1400,51 @@ export default function StockTakePanel({ currentTab }: StockTakePanelProps) {
         </div>
       )}
 
+      {/* ===== 未录入弹窗：逐项去填写 / 全部采用账面数量 ===== */}
+      {showMissingModal && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={() => setShowMissingModal(false)}>
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-2xl max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="px-5 py-4 border-b border-gray-200 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-semibold text-gray-800">还有 {missingItems.length} 项未录入实盘数量</h3>
+                <p className="text-xs text-gray-500 mt-1">
+                  合计系统价值 {formatCurrency(missingSystemValue)}，未录入项不参与盈亏合计
+                </p>
+              </div>
+              <button onClick={() => setShowMissingModal(false)} className="text-gray-400 hover:text-gray-600">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+              {missingItems.map((it) => (
+                <div key={it.id} className="flex items-center gap-3 border border-gray-200 rounded-lg px-3 py-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium text-gray-800 truncate">{it.item_name}</p>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      单位 {it.unit || '-'} · 系统数量 {Number(it.system_quantity)} · 系统价值 {formatCurrency(it.system_value)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => focusMissingItem(it.id)}
+                    className="shrink-0 px-3 py-1.5 rounded-lg text-sm font-medium bg-primary-50 text-primary-700 border border-primary-200 hover:bg-primary-100"
+                  >
+                    去填写
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="px-5 py-3 border-t border-gray-200 flex items-center justify-end gap-2">
+              <button onClick={() => setShowMissingModal(false)} className="btn-secondary">
+                关闭
+              </button>
+              <button onClick={fillAllWithBookAndSubmit} disabled={submitting} className="btn-primary flex items-center gap-1.5">
+                全部采用账面数量（{missingItems.length} 项）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ===== 退回原因弹窗 ===== */}
       {showReturnModal && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={() => !reviewActionLoading && setShowReturnModal(false)}>
@@ -1434,6 +1550,7 @@ interface EditOrDetailViewProps {
   modifiedCount: number;
   updateItem: (id: string, patch: Partial<StockTakeItem>) => void;
   fillAllWithSystem: () => void;
+  highlightId: string | null;
   saving: boolean;
   submitting: boolean;
   onSave: () => void;
@@ -1453,6 +1570,7 @@ function EditOrDetailView(props: EditOrDetailViewProps) {
     view, loading, detail, editItems, filteredItems, categories,
     catFilter, setCatFilter, keyword, setKeyword, onlyDiff, setOnlyDiff,
     editable, summary, modifiedCount, updateItem, fillAllWithSystem,
+    highlightId,
     saving, submitting, onSave, onSubmit, onCancel, onOpenReview, onOpenEdit, canReview,
     onRefreshToken, onExportPdf, refreshingUrl, refreshUrlData,
   } = props;
@@ -1671,9 +1789,20 @@ function EditOrDetailView(props: EditOrDetailViewProps) {
                 const displayQty = actual !== null ? String(actual) : String(it.system_quantity);
                 const isUnconfirmed = actual === null;
                 return (
-                  <tr key={it.id} className={diff !== 0 ? diffColor(diff).replace('text-', 'bg-').replace('-600', '-50/40') : ''}>
+                  <tr
+                    key={it.id}
+                    id={`item-row-${it.id}`}
+                    className={`${diff !== 0 ? diffColor(diff).replace('text-', 'bg-').replace('-600', '-50/40') : ''} ${
+                      highlightId === it.id ? 'bg-amber-50 outline outline-2 outline-amber-400' : ''
+                    }`}
+                  >
                     <td className="text-gray-600 whitespace-nowrap">{it.category_name || '-'}</td>
-                    <td className="font-medium text-gray-800 whitespace-nowrap">{it.item_name}</td>
+                    <td className="font-medium text-gray-800 whitespace-nowrap">
+                      {it.item_name}
+                      {it.remark && it.remark.includes('按账面数量填充') && (
+                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 align-middle">账面</span>
+                      )}
+                    </td>
                     <td className="text-gray-500 text-xs whitespace-nowrap">{it.spec || '-'}</td>
                     <td className="text-gray-500 whitespace-nowrap">{it.unit || '-'}</td>
                     <td className="text-right text-gray-700 whitespace-nowrap">{Number(it.system_quantity)}</td>
@@ -1681,6 +1810,7 @@ function EditOrDetailView(props: EditOrDetailViewProps) {
                     <td className="text-right whitespace-nowrap">
                       {isEditView && editable ? (
                         <input
+                          id={`actual-input-${it.id}`}
                           type="number"
                           step="any"
                           value={displayQty}
