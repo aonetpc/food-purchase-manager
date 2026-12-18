@@ -27,6 +27,7 @@ import {
   getItemDateRange,
   getBedsPerRoom,
   deriveBreakfastSessions,
+  calcMeetingAmount,
   type FlatItem,
 } from './utils';
 import { bookingApi, type BookingApiOrder, type BookingSearchResult, api as coreApi } from '../../lib/api';
@@ -301,7 +302,11 @@ function itemDetail(item: BookingItem): string {
   }
   if (item.itemType === 'meeting') {
     const s = meetingSession(item);
-    if (s) return `${(MEETING_HALLS[s.hall] || { name: s.hall }).name} · ${s.slotType === 'half' ? '半天' : '全天'}`;
+    if (s) {
+      // feat/233: 数量列改为真实场次后，人数在详情列展示
+      const base = `${(MEETING_HALLS[s.hall] || { name: s.hall }).name} · ${s.slotType === 'half' ? '半天' : '全天'}`;
+      return item.pax > 0 ? `${base} · 共${item.pax}人` : base;
+    }
   }
   if (item.itemType === 'wellness') {
     const s = wellnessSession(item);
@@ -1361,7 +1366,10 @@ function DetailModal({
                               return `${rooms}间`;
                             })() : (
                               <>
-                                {it.pax}
+                                {/* feat/233: 会务数量=真实场次数，人数合计放在详情列展示 */}
+                                {it.itemType === 'meeting'
+                                  ? ((it.extra.sessions as any[] | undefined)?.length || 0)
+                                  : it.pax}
                                 {biz.unit}
                               </>
                             )}
@@ -1755,31 +1763,41 @@ function DetailModal({
                                 )}
 
                                 {/* ============= 会务 ============= */}
-                                {it.itemType === 'meeting' && (
-                                  <div className="p-3 bg-teal-50 rounded-lg border border-teal-100">
-                                    <div className="text-[11px] text-teal-600 font-semibold mb-2 flex items-center gap-1">
-                                      <span>📊</span> 会议场次明细
-                                    </div>
-                                    <table className="w-full text-[11px] bg-white rounded border border-gray-100">
-                                      <thead className="bg-gray-50 text-gray-500">
-                                        <tr>
-                                          <th className="px-2 py-1 text-left">#</th>
-                                          <th className="px-2 py-1 text-left">日期</th>
-                                          <th className="px-2 py-1 text-left">时段</th>
-                                          <th className="px-2 py-1 text-left">会议室</th>
-                                          <th className="px-2 py-1 text-center">场型</th>
-                                          <th className="px-2 py-1 text-right">人数</th>
-                                          <th className="px-2 py-1 text-right">单价</th>
-                                          <th className="px-2 py-1 text-right">小计</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody>
-                                        {(it.extra.sessions as any[] || []).map((s, i) => {
-                                          const row = (bizCfg.meetingHalls || []).find((r: any) => r.code === s.hall);
-                                          const unitPrice = s.slotType === 'full'
-                                            ? Number(row?.full_price || (MEETING_HALLS[s.hall as keyof typeof MEETING_HALLS]?.fullPrice) || 0)
-                                            : Number(row?.half_price || (MEETING_HALLS[s.hall as keyof typeof MEETING_HALLS]?.halfPrice) || 0);
-                                          return (
+                                {it.itemType === 'meeting' && (() => {
+                                  // feat/233: 单价优先取手动价 customAmount，标准价仅作参考；
+                                  // 表尾改为逐行求和，并与 order.amount 对账，避免"明细相加≠合计"
+                                  const sessions: any[] = (it.extra.sessions as any[]) || [];
+                                  const rowsData = sessions.map((s) => {
+                                    const autoPrice = calcMeetingAmount(s.hall, s.slotType, bizCfg);
+                                    const manualPrice = s.customAmount !== undefined && s.customAmount !== null
+                                      ? Number(s.customAmount) : null;
+                                    const unitPrice = manualPrice !== null ? manualPrice : autoPrice;
+                                    return { s, autoPrice, unitPrice, isManual: manualPrice !== null && manualPrice !== autoPrice };
+                                  });
+                                  const rowsTotal = rowsData.reduce((sum, r) => sum + r.unitPrice, 0);
+                                  const standardTotal = rowsData.reduce((sum, r) => sum + r.autoPrice, 0);
+                                  const orderAmount = Number(it.amount) || 0;
+                                  const mismatch = rowsTotal !== orderAmount;
+                                  return (
+                                    <div className="p-3 bg-teal-50 rounded-lg border border-teal-100">
+                                      <div className="text-[11px] text-teal-600 font-semibold mb-2 flex items-center gap-1">
+                                        <span>📊</span> 会议场次明细
+                                      </div>
+                                      <table className="w-full text-[11px] bg-white rounded border border-gray-100">
+                                        <thead className="bg-gray-50 text-gray-500">
+                                          <tr>
+                                            <th className="px-2 py-1 text-left">#</th>
+                                            <th className="px-2 py-1 text-left">日期</th>
+                                            <th className="px-2 py-1 text-left">时段</th>
+                                            <th className="px-2 py-1 text-left">会议室</th>
+                                            <th className="px-2 py-1 text-center">场型</th>
+                                            <th className="px-2 py-1 text-right">人数</th>
+                                            <th className="px-2 py-1 text-right">单价</th>
+                                            <th className="px-2 py-1 text-right">小计</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {rowsData.map(({ s, autoPrice, unitPrice, isManual }, i) => (
                                             <tr key={i} className="border-t border-gray-50">
                                               <td className="px-2 py-1 text-gray-400 font-mono">{i + 1}</td>
                                               <td className="px-2 py-1 font-mono text-gray-700">{s.date || '-'}</td>
@@ -1787,30 +1805,52 @@ function DetailModal({
                                               <td className="px-2 py-1 text-gray-800 font-medium">{hallName(s.hall)}</td>
                                               <td className="px-2 py-1 text-center text-gray-500">{s.slotType === 'full' ? '全天' : '半天'}</td>
                                               <td className="px-2 py-1 text-right text-gray-700">{s.pax || 0}</td>
-                                              <td className="px-2 py-1 text-right font-mono text-gray-600">¥{unitPrice.toLocaleString()}</td>
+                                              <td className="px-2 py-1 text-right font-mono text-gray-600">
+                                                ¥{unitPrice.toLocaleString()}
+                                                {isManual && (
+                                                  <span
+                                                    className="ml-1 text-[9px] text-purple-600 border border-purple-200 rounded px-1 cursor-help"
+                                                    title={`标准价 ¥${autoPrice.toLocaleString()}（${s.slotType === 'full' ? '全天' : '半天'}）；本场手动录入 ¥${unitPrice.toLocaleString()}`}
+                                                  >
+                                                    手动价
+                                                  </span>
+                                                )}
+                                              </td>
                                               <td className="px-2 py-1 text-right font-mono text-green-700">¥{unitPrice.toLocaleString()}</td>
                                             </tr>
-                                          );
-                                        })}
-                                      </tbody>
-                                      <tfoot>
-                                        <tr className="bg-gray-50 border-t border-gray-100">
-                                          <td colSpan={7} className="px-2 py-1 text-right text-gray-500">合计</td>
-                                          <td className="px-2 py-1 text-right font-mono font-semibold text-green-700">¥{(it.amount||0).toLocaleString()}</td>
-                                        </tr>
-                                      </tfoot>
-                                    </table>
-                                    {/* feat/164: 会议备注 */}
-                                    {((it.extra as any).remark || (it.extra as any).placeholderNote) && (
-                                      <div className="mt-2 p-2 bg-teal-50 rounded border border-teal-100">
-                                        <div className="text-[11px] text-teal-600 font-semibold mb-1">📝 会议备注</div>
-                                        <div className="text-[12px] text-gray-700 bg-white rounded p-2 border border-teal-100">
-                                          {(it.extra as any).remark || (it.extra as any).placeholderNote}
+                                          ))}
+                                        </tbody>
+                                        <tfoot>
+                                          <tr className="bg-gray-50 border-t border-gray-100">
+                                            <td colSpan={7} className="px-2 py-1 text-right text-gray-500">合计</td>
+                                            <td className="px-2 py-1 text-right font-mono font-semibold text-green-700">¥{rowsTotal.toLocaleString()}</td>
+                                          </tr>
+                                          {mismatch && (
+                                            <tr className="bg-amber-50 border-t border-amber-100">
+                                              <td colSpan={8} className="px-2 py-1 text-right text-[10px] text-amber-600">
+                                                ⚠ 与订单金额 ¥{orderAmount.toLocaleString()} 不一致，请以订单金额为准
+                                              </td>
+                                            </tr>
+                                          )}
+                                        </tfoot>
+                                      </table>
+                                      {standardTotal !== rowsTotal && (
+                                        <div className="mt-1.5 text-[10px] text-gray-500">
+                                          标准价合计 ¥{standardTotal.toLocaleString()} · 本单手动价合计 ¥{rowsTotal.toLocaleString()}（{rowsTotal - standardTotal >= 0 ? '+' : '-'}¥{Math.abs(rowsTotal - standardTotal).toLocaleString()}）
                                         </div>
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
+                                      )}
+                                      {/* feat/164: 会议备注 */}
+                                      {((it.extra as any).remark || (it.extra as any).placeholderNote) && (
+                                        <div className="mt-2 p-2 bg-teal-50 rounded border border-teal-100">
+                                          <div className="text-[11px] text-teal-600 font-semibold mb-1">📝 会议备注</div>
+                                          <div className="text-[12px] text-gray-700 bg-white rounded p-2 border border-teal-100">
+                                            {(it.extra as any).remark || (it.extra as any).placeholderNote}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
 
                                 {/* ============= 康乐 ============= */}
                                 {it.itemType === 'wellness' && (

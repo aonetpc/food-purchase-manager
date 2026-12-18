@@ -100,7 +100,7 @@ export const LODGING_TYPES: Record<LodgingType, { name: string; price: number }>
 // 会议厅
 export const MEETING_HALLS: Record<MeetingHall, { name: string; capacity: number; halfPrice: number; fullPrice: number }> = {
   siji:     { name: '四季厅', capacity: 80,  halfPrice: 2000, fullPrice: 3500 },
-  shanshui: { name: '山水厅', capacity: 40,  halfPrice: 1200, fullPrice: 2200 },
+  shanshui: { name: '山水厅', capacity: 40,  halfPrice: 3000, fullPrice: 6000 },
   qingquan: { name: '清泉厅', capacity: 20,  halfPrice: 600,  fullPrice: 1100 },
   wanghu:   { name: '望湖厅', capacity: 120, halfPrice: 3000, fullPrice: 5800 },
 };
